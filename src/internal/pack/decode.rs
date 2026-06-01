@@ -2,8 +2,9 @@
 //! and populates caches/metadata for downstream consumers.
 
 use std::{
+    fs::File,
     io::{self, BufRead, Cursor, ErrorKind, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -75,6 +76,33 @@ struct SharedParams {
     pub caches: Arc<Caches>,
     pub cache_objs_mem_size: Arc<AtomicUsize>,
     pub callback: Arc<dyn Fn(MetaAttached<Entry, EntryMeta>) + Sync + Send>,
+}
+
+/// Object type statistics collected from raw pack entries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PackStats {
+    pub total: usize,
+    pub commits: usize,
+    pub trees: usize,
+    pub blobs: usize,
+    pub tags: usize,
+    pub deltas: usize,
+}
+
+impl PackStats {
+    fn record(&mut self, object_type: ObjectType) {
+        self.total += 1;
+        match object_type {
+            ObjectType::Commit => self.commits += 1,
+            ObjectType::Tree => self.trees += 1,
+            ObjectType::Blob => self.blobs += 1,
+            ObjectType::Tag => self.tags += 1,
+            ObjectType::OffsetDelta | ObjectType::HashDelta | ObjectType::OffsetZstdelta => {
+                self.deltas += 1
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Drop for Pack {
@@ -291,6 +319,17 @@ impl Pack {
         pack: &mut (impl BufRead + Send),
         offset: &mut usize,
     ) -> Result<Option<CacheObject>, GitError> {
+        Pack::decode_pack_object_with_type_observer(pack, offset, |_| {})
+    }
+
+    fn decode_pack_object_with_type_observer<F>(
+        pack: &mut (impl BufRead + Send),
+        offset: &mut usize,
+        mut observe_type: F,
+    ) -> Result<Option<CacheObject>, GitError>
+    where
+        F: FnMut(ObjectType),
+    {
         let init_offset = *offset;
         let mut hasher = crc32fast::Hasher::new();
         let mut reader = CrcCountingReader {
@@ -312,6 +351,7 @@ impl Pack {
 
         // Check if the object type is valid
         let t = ObjectType::from_pack_type_u8(type_bits)?;
+        observe_type(t);
 
         match t {
             ObjectType::Commit | ObjectType::Tree | ObjectType::Blob | ObjectType::Tag => {
@@ -392,6 +432,36 @@ impl Pack {
                 "AI object type `{other}` cannot appear in a pack file"
             ))),
         }
+    }
+
+    /// Collect raw object type statistics from a pack file path.
+    pub fn stats_from_path(path: impl AsRef<Path>) -> Result<PackStats, GitError> {
+        let file = File::open(path)?;
+        let mut reader = io::BufReader::new(file);
+        Pack::stats(&mut reader)
+    }
+
+    /// Collect raw object type statistics from a pack stream.
+    pub fn stats(pack: &mut (impl BufRead + Send)) -> Result<PackStats, GitError> {
+        let mut reader = Wrapper::new(io::BufReader::new(pack));
+        let (object_num, _) = Pack::check_header(&mut reader)?;
+        let mut offset: usize = 12;
+        let mut stats = PackStats::default();
+
+        for _ in 0..object_num {
+            Pack::decode_pack_object_with_type_observer(&mut reader, &mut offset, |object_type| {
+                stats.record(object_type);
+            })?;
+        }
+
+        if stats.total != object_num as usize {
+            return Err(GitError::InvalidPackFile(format!(
+                "Pack header declares {object_num} objects, but {} were decoded",
+                stats.total
+            )));
+        }
+
+        Ok(stats)
     }
 
     /// Decodes a pack file from a given Read and BufRead source, for each object in the pack,
@@ -846,6 +916,36 @@ mod tests {
             }
             Err(e) => panic!("Decompression failed: {e:?}"),
         }
+    }
+
+    #[test]
+    fn test_pack_stats_from_path_small_pack() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/small-sha1.pack");
+
+        let stats = Pack::stats_from_path(source).unwrap();
+
+        assert_eq!(stats.total, 19);
+        assert_eq!(stats.commits, 2);
+        assert_eq!(stats.trees, 2);
+        assert_eq!(stats.blobs, 15);
+        assert_eq!(stats.tags, 0);
+        assert_eq!(stats.deltas, 0);
+        assert_eq!(
+            stats.total,
+            stats.commits + stats.trees + stats.blobs + stats.tags + stats.deltas
+        );
+    }
+
+    #[test]
+    fn test_pack_stats_from_path_missing_file() {
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/not-exist.pack");
+
+        let err = Pack::stats_from_path(source).unwrap_err();
+
+        assert!(matches!(err, crate::errors::GitError::IOError(_)));
     }
 
     #[test]
